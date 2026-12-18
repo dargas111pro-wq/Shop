@@ -27,6 +27,8 @@ create table if not exists giveaways(id integer primary key autoincrement,title 
 """)
 for c in ("ref integer", "rname text", "phone text", "addr text"):
     with contextlib.suppress(Exception): db.execute("alter table users add column " + c)
+with contextlib.suppress(Exception): db.execute("alter table orders add column bonus integer default 0")
+db.execute("create table if not exists favs(uid integer, pid integer, primary key(uid,pid))")
 db.commit()
 
 def q(sql, *a):
@@ -66,14 +68,23 @@ async def api(r):
         sp, lv = level(uid)
         fr = q("select count(*) c from users where ref=?", uid)[0]["c"]
         ea = q("select count(distinct u.id) c from users u join orders o on o.uid=u.id and o.status='done' where u.ref=?", uid)[0]["c"] * 100
+        sold = {}
+        for o in q("select items from orders where status!='cancel'"):
+            for i in json.loads(o["items"]): sold[i["id"]] = sold.get(i["id"], 0) + i["q"]
+        prods = [dict(p, sold=sold.get(p["id"], 0)) for p in q("select * from products order by id desc")]
         return J({"spent": sp, "lv": lv, "levels": LV, "bot": BOT_USER.get("n", ""), "friends": fr, "earned": ea,
                   "me": q("select * from users where id=?", uid)[0], "tg_photo": u.get("photo_url"), "admin": adm,
-                  "products": q("select * from products order by id desc"),
+                  "products": prods, "favs": [r["pid"] for r in q("select pid from favs where uid=?", uid)],
                   "giveaways": q("select * from giveaways order by id desc"),
-                  "orders": q("select * from orders where uid=? order by id desc", uid)})
+                  "orders": q("select * from orders where uid=? and (ts>? or status in ('new','work')) order by id desc", uid, int(time.time()) - 30 * 86400)})
     if a == "avatar":
         if not str(b.get("img", "")).startswith("data:image/"): return J({"err": "bad"}, 400)
         ex("update users set avatar=? where id=?", b["img"][:400000], uid); return J({"ok": 1})
+    if a == "fav":
+        pid = int(b["id"])
+        if q("select 1 from favs where uid=? and pid=?", uid, pid): ex("delete from favs where uid=? and pid=?", uid, pid)
+        else: ex("insert into favs(uid,pid) values(?,?)", uid, pid)
+        return J({"ok": 1})
     if a == "contacts":
         ex("update users set rname=?,phone=?,addr=? where id=?", b["rname"][:60], b["phone"][:30], b["addr"][:300], uid)
         return J({"ok": 1})
@@ -93,8 +104,8 @@ async def api(r):
         tot -= spend
         if spend: ex("update users set points=points-? where id=?", spend, uid)
         for i in its: ex("update products set stock=stock-? where id=?", i["q"], i["id"])
-        oid = ex("insert into orders(uid,items,total,phone,addr,ts) values(?,?,?,?,?,?)",
-                 uid, json.dumps(its, ensure_ascii=False), tot, b["phone"][:30], b["addr"][:300], int(time.time()))
+        oid = ex("insert into orders(uid,items,total,phone,addr,ts,bonus) values(?,?,?,?,?,?,?)",
+                 uid, json.dumps(its, ensure_ascii=False), tot, b["phone"][:30], b["addr"][:300], int(time.time()), spend)
         txt = (f"🛒 Заказ #{oid} от {html.escape(u.get('first_name',''))} (@{u.get('username','-')}, ID {uid})\n"
                + "\n".join(f"• {html.escape(i['n'])} × {i['q']}" for i in its)
                + f"\nИтого: {tot} ₽" + (f" (оплачено бонусами: {spend})" if spend else "") + f"\n📞 {html.escape(b['phone'])}\n📍 {html.escape(b['addr'])}")
@@ -104,12 +115,19 @@ async def api(r):
 
     if not adm: return J({"err": "forbidden"}, 403)
     if a == "prod_save":
+        old = q("select stock from products where id=?", b["id"]) if b.get("id") else []
         v = (b["name"], b["cat"], int(b["price"]), int(b["stock"]))
         if b.get("id"):
             ex("update products set name=?,cat=?,price=?,stock=? where id=?", *v, b["id"])
             if b.get("photo"): ex("update products set photo=? where id=?", b["photo"], b["id"])
         else:
             ex("insert into products(name,cat,price,stock,photo) values(?,?,?,?,?)", *v, b.get("photo", ""))
+        if old and old[0]["stock"] <= 0 < int(b["stock"]):
+            kb = (InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="💨 Открыть VAPE HUB", web_app=WebAppInfo(url=URL))]])
+                  if URL.startswith("https://") else None)
+            for f in q("select uid from favs where pid=?", int(b["id"])):
+                with contextlib.suppress(Exception):
+                    await bot.send_message(f["uid"], f"🔔 <b>{html.escape(b['name'])}</b> снова в наличии! Успей заказать.", reply_markup=kb)
     elif a == "prod_del": ex("delete from products where id=?", b["id"])
     elif a == "gv_add":
         ex("insert into giveaways(title,text,prize,ts) values(?,?,?,?)", b["title"], b["text"], b["prize"], int(time.time()))
