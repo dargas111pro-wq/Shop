@@ -2,7 +2,7 @@ import os, json, hmac, hashlib, sqlite3, html, time, asyncio, contextlib, loggin
 from urllib.parse import parse_qsl
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F
-from aiogram.filters import CommandStart
+from aiogram.filters import CommandStart, CommandObject
 from aiogram.enums import ParseMode
 from aiogram.client.default import DefaultBotProperties
 from aiogram.types import (InlineKeyboardMarkup, InlineKeyboardButton,
@@ -25,12 +25,22 @@ create table if not exists products(id integer primary key autoincrement,name te
 create table if not exists orders(id integer primary key autoincrement,uid integer,items text,total integer,phone text,addr text,status text default 'new',ts integer);
 create table if not exists giveaways(id integer primary key autoincrement,title text,text text,prize text,ts integer);
 """)
+for c in ("ref integer", "rname text", "phone text", "addr text"):
+    with contextlib.suppress(Exception): db.execute("alter table users add column " + c)
+db.commit()
 
 def q(sql, *a):
     return [dict(r) for r in db.execute(sql, a).fetchall()]
 
 def ex(sql, *a):
     c = db.execute(sql, a); db.commit(); return c.lastrowid
+
+LV = [("Бронза", 0, 0), ("Серебро", 15000, 3), ("Золото", 40000, 5)]  # (название, сумма покупок ₽, скидка %)
+BOT_USER = {}
+
+def level(uid):
+    s = q("select coalesce(sum(total),0) t from orders where uid=? and status='done'", uid)[0]["t"]
+    return s, max(j for j, l in enumerate(LV) if s >= l[1])
 
 J = lambda d, s=200: web.json_response(d, status=s)
 
@@ -53,13 +63,20 @@ async def api(r):
     adm = uid in ADMINS or bool(q("select 1 from users where id=? and admin=1", uid))
 
     if a == "init":
-        return J({"me": q("select * from users where id=?", uid)[0], "tg_photo": u.get("photo_url"), "admin": adm,
+        sp, lv = level(uid)
+        fr = q("select count(*) c from users where ref=?", uid)[0]["c"]
+        ea = q("select count(distinct u.id) c from users u join orders o on o.uid=u.id and o.status='done' where u.ref=?", uid)[0]["c"] * 100
+        return J({"spent": sp, "lv": lv, "levels": LV, "bot": BOT_USER.get("n", ""), "friends": fr, "earned": ea,
+                  "me": q("select * from users where id=?", uid)[0], "tg_photo": u.get("photo_url"), "admin": adm,
                   "products": q("select * from products order by id desc"),
                   "giveaways": q("select * from giveaways order by id desc"),
                   "orders": q("select * from orders where uid=? order by id desc", uid)})
     if a == "avatar":
         if not str(b.get("img", "")).startswith("data:image/"): return J({"err": "bad"}, 400)
         ex("update users set avatar=? where id=?", b["img"][:400000], uid); return J({"ok": 1})
+    if a == "contacts":
+        ex("update users set rname=?,phone=?,addr=? where id=?", b["rname"][:60], b["phone"][:30], b["addr"][:300], uid)
+        return J({"ok": 1})
     if a == "order":
         its, tot = [], 0
         for i in b["items"]:
@@ -70,12 +87,17 @@ async def api(r):
             p = p[0]; tot += p["price"] * i["qty"]
             its.append({"id": p["id"], "n": p["name"], "q": i["qty"], "p": p["price"]})
         if not its: return J({"err": "Корзина пуста"})
+        sp_, lv = level(uid); sub = tot; tot = sub - sub * LV[lv][2] // 100
+        pts = q("select points from users where id=?", uid)[0]["points"]
+        spend = min(pts, tot * 15 // 100) if b.get("spend") else 0
+        tot -= spend
+        if spend: ex("update users set points=points-? where id=?", spend, uid)
         for i in its: ex("update products set stock=stock-? where id=?", i["q"], i["id"])
         oid = ex("insert into orders(uid,items,total,phone,addr,ts) values(?,?,?,?,?,?)",
                  uid, json.dumps(its, ensure_ascii=False), tot, b["phone"][:30], b["addr"][:300], int(time.time()))
         txt = (f"🛒 Заказ #{oid} от {html.escape(u.get('first_name',''))} (@{u.get('username','-')}, ID {uid})\n"
                + "\n".join(f"• {html.escape(i['n'])} × {i['q']}" for i in its)
-               + f"\nИтого: {tot} ₽\n📞 {html.escape(b['phone'])}\n📍 {html.escape(b['addr'])}")
+               + f"\nИтого: {tot} ₽" + (f" (оплачено бонусами: {spend})" if spend else "") + f"\n📞 {html.escape(b['phone'])}\n📍 {html.escape(b['addr'])}")
         for x in ADMINS:
             with contextlib.suppress(Exception): await bot.send_message(x, txt)
         return J({"ok": oid})
@@ -98,6 +120,9 @@ async def api(r):
         o = q("select * from orders where id=?", b["id"])[0]
         if b["status"] == "done" and o["status"] != "done":
             ex("update users set points=points+? where id=?", o["total"] // 20, o["uid"])
+            rf = q("select ref from users where id=?", o["uid"])[0]["ref"]
+            if rf and q("select count(*) c from orders where uid=? and status='done'", o["uid"])[0]["c"] == 0:
+                ex("update users set points=points+100 where id=?", rf)
         ex("update orders set status=? where id=?", b["status"], b["id"])
     elif a == "points":
         ex("update users set points=max(0,points+?) where id=?", int(b["delta"]), int(b["uid"]))
@@ -128,7 +153,11 @@ async def asset(r):
 E = lambda i, f: f'<tg-emoji emoji-id="{i}">{f}</tg-emoji>'
 
 @dp.message(CommandStart())
-async def start(m):
+async def start(m, command: CommandObject):
+    ar = command.args or ""
+    if ar.startswith("ref_") and ar[4:].isdigit() and int(ar[4:]) != m.from_user.id:
+        ex("insert or ignore into users(id,name,uname,ref) values(?,?,?,?)",
+           m.from_user.id, m.from_user.first_name or "", m.from_user.username or "", int(ar[4:]))
     n = html.escape(m.from_user.first_name or "")
     t = (f"{E('5472055112702629499','👋')} Привет, <b>{n}</b>!\n\n"
          "Это <b>VAPE HUB</b> — твой проводник в мир качественного пара прямо в Telegram.\n\n"
@@ -170,9 +199,10 @@ async def main():
     if URL.startswith("https://"):
         await bot.set_chat_menu_button(menu_button=MenuButtonWebApp(text="Каталог", web_app=WebAppInfo(url=URL)))
     await bot.delete_webhook(drop_pending_updates=True)
-    logging.info("Бот запущен: @%s", (await bot.get_me()).username)
+    BOT_USER["n"] = (await bot.get_me()).username
+    logging.info("Бот запущен: @%s", BOT_USER["n"])
     await dp.start_polling(bot)
 
 if __name__ == "__main__":
     asyncio.run(main())
-      
+           
