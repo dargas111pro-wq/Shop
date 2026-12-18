@@ -107,9 +107,9 @@ async def api(r):
     return J({"ok": 1})
 
 @web.middleware
-async def cors(r, h):
+async def cors(request, handler):
     try:
-        resp = web.Response() if r.method == "OPTIONS" else await h(r)
+        resp = web.Response() if request.method == "OPTIONS" else await handler(request)
     except web.HTTPException as e:
         resp = e
     resp.headers.update({"Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "Content-Type",
@@ -175,3 +175,4 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+      
